@@ -371,7 +371,7 @@ class InstructorOpenAIProvider:
                 ),
                 "max_retries": 0,
                 "temperature": generation.temperature,
-                "max_tokens": generation.max_output_tokens,
+                "max_completion_tokens": generation.max_output_tokens,
             }
             if generation.seed is not None:
                 request["seed"] = generation.seed
