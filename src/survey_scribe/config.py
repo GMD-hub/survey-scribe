@@ -42,6 +42,9 @@ class GenerationConfig(BaseModel):
     temperature: float = Field(default=0.0, ge=0.0, le=2.0, strict=True, allow_inf_nan=False)
     max_output_tokens: int = Field(default=4096, ge=1, strict=True)
     seed: int | None = Field(default=None, strict=True)
+    # When set, OpenAI calls go to the Responses API, which takes a reasoning effort
+    # together with function tools. When unset, calls use Chat Completions as before.
+    reasoning_effort: Literal["none", "minimal", "low", "medium", "high", "xhigh"] | None = None
 
 
 class RetryConfig(BaseModel):

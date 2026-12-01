@@ -11,7 +11,7 @@ from enum import StrEnum
 from importlib import import_module
 from json import JSONDecodeError
 from types import MappingProxyType
-from typing import Literal, TypeVar, cast
+from typing import Any, Literal, TypeVar, cast
 from urllib.parse import parse_qsl, urlsplit
 
 from pydantic import BaseModel, ValidationError, create_model
@@ -22,6 +22,7 @@ from survey_scribe.providers.base import (
     ConcurrencyLimiter,
     NormalizedUsage,
     ProviderAuthenticationError,
+    ProviderCapabilityError,
     ProviderDependencyError,
     ProviderMessage,
     ProviderRateLimitError,
@@ -185,6 +186,9 @@ class InstructorOpenAIProvider:
     ) -> ProviderResponse[T]:
         descriptor = self.inspect_schema(response_model)
         self.capabilities.validate_generation(generation)
+        if generation.reasoning_effort is not None and generation.seed is not None:
+            # A reasoning effort sends the call to the Responses API, which has no seed.
+            raise ProviderCapabilityError("setting")
         completion = self._completion
         if completion is None:
             dependency_missing = False
@@ -360,6 +364,10 @@ class InstructorOpenAIProvider:
             messages = cast(tuple[ProviderMessage, ...], kwargs["messages"])
             response_model = cast(type[BaseModel], kwargs["response_model"])
             request_schema = cast(Mapping[str, object], kwargs["request_schema"])
+            if generation.reasoning_effort is not None:
+                return await _complete_with_responses(
+                    client, kwargs, openai.lib._pydantic.to_strict_json_schema
+                )
             request: dict[str, object] = {
                 "model": kwargs["model"],
                 "messages": [
@@ -397,6 +405,82 @@ class InstructorOpenAIProvider:
     @property
     def _dependency_extra(self) -> Literal["openai", "anthropic"]:
         return "openai"
+
+
+async def _complete_with_responses(
+    client: Any, kwargs: Mapping[str, object], strict_schema: Any
+) -> object:
+    """Call the Responses API, which takes a reasoning effort together with function tools.
+
+    This path calls the OpenAI SDK directly and not through Instructor. Instructor drops
+    "strict" from the tool, and its retry code fails on the reasoning item that comes
+    before the function call. generate() validates the answer and retries a bad answer,
+    as on the chat path. The Responses API has no seed parameter, so the request sends
+    none. The Responses API stores a response by default, so the request sends store=False.
+    """
+    generation = cast(GenerationConfig, kwargs["generation"])
+    messages = cast(tuple[ProviderMessage, ...], kwargs["messages"])
+    response_model = cast(type[BaseModel], kwargs["response_model"])
+    wire_model = _strict_wire_response_model(
+        response_model, cast(Mapping[str, object], kwargs["request_schema"])
+    )
+    tool_name = wire_model.__name__
+    response = await client.responses.create(
+        model=kwargs["model"],
+        input=[{"role": message.role, "content": message.content} for message in messages],
+        tools=[
+            {
+                "type": "function",
+                "name": tool_name,
+                # The SDK step makes the schema strict-ready, the same as the chat path.
+                "parameters": strict_schema(wire_model),
+                "strict": True,
+            }
+        ],
+        tool_choice={"type": "function", "name": tool_name},
+        temperature=generation.temperature,
+        max_output_tokens=generation.max_output_tokens,
+        reasoning={"effort": generation.reasoning_effort},
+        store=False,
+    )
+    finish_reason = _responses_finish_reason(response)
+    if finish_reason == "length":
+        raise ProviderTruncationError()
+    # A reasoning model puts reasoning items before the function call, so search the
+    # whole output. An answer that is missing or does not fit goes back as None.
+    # generate() then counts a validation failure and asks again.
+    output: BaseModel | None = None
+    for item in getattr(response, "output", None) or ():
+        arguments = getattr(item, "arguments", None)
+        if getattr(item, "type", None) == "function_call" and isinstance(arguments, str):
+            try:
+                output = response_model.model_validate_json(arguments)
+            except ValidationError:
+                output = None
+            break
+    usage = getattr(response, "usage", None)
+    return output, {
+        "finish_reason": finish_reason,
+        "response_id": getattr(response, "id", None),
+        "usage": {
+            "input_tokens": getattr(usage, "input_tokens", 0),
+            "output_tokens": getattr(usage, "output_tokens", 0),
+            "total_tokens": getattr(usage, "total_tokens", 0),
+        }
+        if usage is not None
+        else None,
+    }
+
+
+def _responses_finish_reason(response: object) -> str | None:
+    """Map a Responses API status to the finish reason that Chat Completions uses."""
+    status = getattr(response, "status", None)
+    if status == "completed":
+        return "stop"
+    if status == "incomplete":
+        reason = getattr(getattr(response, "incomplete_details", None), "reason", None)
+        return "length" if reason == "max_output_tokens" else reason
+    return status if isinstance(status, str) else None
 
 
 def _strict_wire_response_model(
@@ -574,6 +658,8 @@ def _is_provider_validation_error(error: BaseException) -> bool:
 
 
 def _is_provider_truncation_error(error: BaseException) -> bool:
+    if isinstance(error, ProviderTruncationError):
+        return True
     module, name = _exception_identity(error)
     return module == "instructor" and name == "IncompleteOutputException"
 
