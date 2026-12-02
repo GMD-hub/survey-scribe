@@ -5,10 +5,13 @@ from __future__ import annotations
 import asyncio
 import copy
 import inspect
+import re
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from enum import StrEnum
 from importlib import import_module
-from typing import Literal, TypeVar, cast
+from json import JSONDecodeError
+from types import MappingProxyType
+from typing import Any, Literal, TypeVar, cast
 from urllib.parse import parse_qsl, urlsplit
 
 from pydantic import BaseModel, ValidationError, create_model
@@ -19,6 +22,7 @@ from survey_scribe.providers.base import (
     ConcurrencyLimiter,
     NormalizedUsage,
     ProviderAuthenticationError,
+    ProviderCapabilityError,
     ProviderDependencyError,
     ProviderMessage,
     ProviderRateLimitError,
@@ -39,6 +43,15 @@ _PRESET_BASE_URLS = {
     "vercel": "https://ai-gateway.vercel.sh/v1",
 }
 _ALLOWED_DEFAULT_HEADERS = frozenset({"http-referer", "x-title"})
+_SDK_MODULES = frozenset({"openai", "anthropic"})
+_RETRY_WRAPPERS = frozenset(
+    {("instructor", "InstructorRetryException"), ("tenacity", "RetryError")}
+)
+_INSTRUCTOR_PARSE_ERRORS = frozenset(
+    {("instructor", "ValidationError"), ("instructor", "AsyncValidationError")}
+)
+_MAX_WRAPPER_DEPTH = 4
+_API_FACT = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.\[\]-]{0,63}")
 
 
 class OpenAICompatiblePreset(StrEnum):
@@ -48,6 +61,18 @@ class OpenAICompatiblePreset(StrEnum):
     openrouter = "openrouter"
     vercel = "vercel"
     custom = "custom"
+
+
+class ProviderApiError(ProviderTransportError):
+    """A transport failure that the provider API reported.
+
+    The details hold the HTTP status and the API error type, code and param. They never
+    hold the message text, the request body, a key or a header.
+    """
+
+    def __init__(self, *, retryable: bool, details: Mapping[str, str | int]) -> None:
+        super().__init__(retryable=retryable)
+        self.details: Mapping[str, str | int] = MappingProxyType(dict(details))
 
 
 class InstructorOpenAIProvider:
@@ -161,6 +186,9 @@ class InstructorOpenAIProvider:
     ) -> ProviderResponse[T]:
         descriptor = self.inspect_schema(response_model)
         self.capabilities.validate_generation(generation)
+        if generation.reasoning_effort is not None and generation.seed is not None:
+            # A reasoning effort sends the call to the Responses API, which has no seed.
+            raise ProviderCapabilityError("setting")
         completion = self._completion
         if completion is None:
             dependency_missing = False
@@ -242,6 +270,9 @@ class InstructorOpenAIProvider:
             except Exception as error:
                 request_headers = None
                 result = None
+                # Instructor wraps the SDK error. Python deletes this name when the clause
+                # ends, so the frame keeps no reference to the raw error.
+                error = _unwrap_retry_wrapper(error)
                 if _is_provider_truncation_error(error):
                     failure = ProviderTruncationError()
                 elif _is_provider_validation_error(error):
@@ -333,6 +364,10 @@ class InstructorOpenAIProvider:
             messages = cast(tuple[ProviderMessage, ...], kwargs["messages"])
             response_model = cast(type[BaseModel], kwargs["response_model"])
             request_schema = cast(Mapping[str, object], kwargs["request_schema"])
+            if generation.reasoning_effort is not None:
+                return await _complete_with_responses(
+                    client, kwargs, openai.lib._pydantic.to_strict_json_schema
+                )
             request: dict[str, object] = {
                 "model": kwargs["model"],
                 "messages": [
@@ -344,7 +379,7 @@ class InstructorOpenAIProvider:
                 ),
                 "max_retries": 0,
                 "temperature": generation.temperature,
-                "max_tokens": generation.max_output_tokens,
+                "max_completion_tokens": generation.max_output_tokens,
             }
             if generation.seed is not None:
                 request["seed"] = generation.seed
@@ -370,6 +405,82 @@ class InstructorOpenAIProvider:
     @property
     def _dependency_extra(self) -> Literal["openai", "anthropic"]:
         return "openai"
+
+
+async def _complete_with_responses(
+    client: Any, kwargs: Mapping[str, object], strict_schema: Any
+) -> object:
+    """Call the Responses API, which takes a reasoning effort together with function tools.
+
+    This path calls the OpenAI SDK directly and not through Instructor. Instructor drops
+    "strict" from the tool, and its retry code fails on the reasoning item that comes
+    before the function call. generate() validates the answer and retries a bad answer,
+    as on the chat path. The Responses API has no seed parameter, so the request sends
+    none. The Responses API stores a response by default, so the request sends store=False.
+    """
+    generation = cast(GenerationConfig, kwargs["generation"])
+    messages = cast(tuple[ProviderMessage, ...], kwargs["messages"])
+    response_model = cast(type[BaseModel], kwargs["response_model"])
+    wire_model = _strict_wire_response_model(
+        response_model, cast(Mapping[str, object], kwargs["request_schema"])
+    )
+    tool_name = wire_model.__name__
+    response = await client.responses.create(
+        model=kwargs["model"],
+        input=[{"role": message.role, "content": message.content} for message in messages],
+        tools=[
+            {
+                "type": "function",
+                "name": tool_name,
+                # The SDK step makes the schema strict-ready, the same as the chat path.
+                "parameters": strict_schema(wire_model),
+                "strict": True,
+            }
+        ],
+        tool_choice={"type": "function", "name": tool_name},
+        temperature=generation.temperature,
+        max_output_tokens=generation.max_output_tokens,
+        reasoning={"effort": generation.reasoning_effort},
+        store=False,
+    )
+    finish_reason = _responses_finish_reason(response)
+    if finish_reason == "length":
+        raise ProviderTruncationError()
+    # A reasoning model puts reasoning items before the function call, so search the
+    # whole output. An answer that is missing or does not fit goes back as None.
+    # generate() then counts a validation failure and asks again.
+    output: BaseModel | None = None
+    for item in getattr(response, "output", None) or ():
+        arguments = getattr(item, "arguments", None)
+        if getattr(item, "type", None) == "function_call" and isinstance(arguments, str):
+            try:
+                output = response_model.model_validate_json(arguments)
+            except ValidationError:
+                output = None
+            break
+    usage = getattr(response, "usage", None)
+    return output, {
+        "finish_reason": finish_reason,
+        "response_id": getattr(response, "id", None),
+        "usage": {
+            "input_tokens": getattr(usage, "input_tokens", 0),
+            "output_tokens": getattr(usage, "output_tokens", 0),
+            "total_tokens": getattr(usage, "total_tokens", 0),
+        }
+        if usage is not None
+        else None,
+    }
+
+
+def _responses_finish_reason(response: object) -> str | None:
+    """Map a Responses API status to the finish reason that Chat Completions uses."""
+    status = getattr(response, "status", None)
+    if status == "completed":
+        return "stop"
+    if status == "incomplete":
+        reason = getattr(getattr(response, "incomplete_details", None), "reason", None)
+        return "length" if reason == "max_output_tokens" else reason
+    return status if isinstance(status, str) else None
 
 
 def _strict_wire_response_model(
@@ -455,7 +566,77 @@ def _classify_transport_error(error: Exception) -> ProviderTransportError:
         or _is_sdk_connection_error(error)
         or (isinstance(status, int) and (status == 408 or status >= 500))
     )
+    details = _api_error_details(error)
+    if details:
+        return ProviderApiError(retryable=retryable, details=details)
     return ProviderTransportError(retryable=retryable)
+
+
+def _api_error_details(error: Exception) -> dict[str, str | int]:
+    """Return the HTTP status and the API error type, code and param of an SDK error.
+
+    The function does not read the message, the headers or the request. It keeps a
+    value only if the value is a short identifier.
+    """
+    status = getattr(error, "status_code", None)
+    module, _name = _exception_identity(error)
+    if module not in _SDK_MODULES or not isinstance(status, int) or isinstance(status, bool):
+        return {}
+    body = getattr(error, "body", None)
+    fields = body if isinstance(body, Mapping) else {}
+    details: dict[str, str | int] = {"http_status": status}
+    for key, field in (
+        ("api_error_type", "type"),
+        ("api_error_code", "code"),
+        ("api_error_param", "param"),
+    ):
+        value = _safe_api_fact(fields.get(field))
+        if value is not None:
+            details[key] = value
+    return details
+
+
+def _safe_api_fact(value: object) -> str | None:
+    if isinstance(value, int) and not isinstance(value, bool):
+        value = str(value)
+    if isinstance(value, str) and _API_FACT.fullmatch(value):
+        return value
+    return None
+
+
+def _unwrap_retry_wrapper(error: Exception) -> Exception:
+    """Return the error that a retry wrapper holds, unless that error is a parse failure.
+
+    Instructor wraps every error of the SDK call in InstructorRetryException. It does
+    this even when it makes no retry. The caller must classify the SDK error and not the
+    wrapper. A parse failure keeps the wrapper, because it is a validation failure.
+    """
+    current = error
+    for _ in range(_MAX_WRAPPER_DEPTH):
+        if _exception_identity(current) not in _RETRY_WRAPPERS:
+            return current
+        held = _held_error(current)
+        if held is None or _is_parse_failure(held):
+            return error
+        current = held
+    return error
+
+
+def _held_error(wrapper: Exception) -> Exception | None:
+    held = wrapper.args[0] if wrapper.args else None
+    if not isinstance(held, Exception):
+        held = wrapper.__cause__
+    return held if isinstance(held, Exception) else None
+
+
+def _is_parse_failure(error: Exception) -> bool:
+    """Return whether the model answered but the answer does not fit the response model.
+
+    Instructor uses assert statements to reject an answer that has no usable tool call.
+    """
+    return isinstance(error, ValidationError | JSONDecodeError | AssertionError) or (
+        _exception_identity(error) in _INSTRUCTOR_PARSE_ERRORS
+    )
 
 
 def _exception_identity(error: BaseException) -> tuple[str, str]:
@@ -465,21 +646,20 @@ def _exception_identity(error: BaseException) -> tuple[str, str]:
 
 def _is_sdk_connection_error(error: BaseException) -> bool:
     module, name = _exception_identity(error)
-    return module in {"openai", "anthropic"} and name in {
+    return module in _SDK_MODULES and name in {
         "APIConnectionError",
         "APITimeoutError",
     }
 
 
 def _is_provider_validation_error(error: BaseException) -> bool:
-    module, name = _exception_identity(error)
-    return module == "instructor" and name in {
-        "InstructorRetryException",
-        "ValidationError",
-    }
+    identity = _exception_identity(error)
+    return identity in _RETRY_WRAPPERS or identity == ("instructor", "ValidationError")
 
 
 def _is_provider_truncation_error(error: BaseException) -> bool:
+    if isinstance(error, ProviderTruncationError):
+        return True
     module, name = _exception_identity(error)
     return module == "instructor" and name == "IncompleteOutputException"
 

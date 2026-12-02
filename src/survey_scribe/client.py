@@ -392,6 +392,10 @@ def _provider_from_config(config: SurveyScribeConfig) -> StructuredProvider:
     supported = {"temperature", "max_output_tokens"}
     if config.provider != "anthropic":
         supported.add("seed")
+    if config.provider in {"openai", "openrouter", "vercel", "custom"}:
+        # Only the OpenAI-compatible adapter sends a reasoning effort. Azure and
+        # Anthropic reject the setting before any call.
+        supported.add("reasoning_effort")
     capabilities = ModelCapabilities(
         provider=config.provider,
         model=config.model,

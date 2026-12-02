@@ -61,7 +61,7 @@ class ModelCapabilities:
         for value in (self.max_input_tokens, self.max_output_tokens):
             if isinstance(value, bool) or not isinstance(value, int) or value < 1:
                 raise ValueError("capability token limits must be positive integers")
-        known = frozenset({"temperature", "max_output_tokens", "seed"})
+        known = frozenset({"temperature", "max_output_tokens", "seed", "reasoning_effort"})
         if not self.supported_generation_settings.issubset(known):
             raise ValueError("capability row contains an unknown generation setting")
 
@@ -78,6 +78,8 @@ class ModelCapabilities:
         active = {"temperature", "max_output_tokens"}
         if generation.seed is not None:
             active.add("seed")
+        if generation.reasoning_effort is not None:
+            active.add("reasoning_effort")
         if not active.issubset(self.supported_generation_settings):
             raise ProviderCapabilityError("setting")
         if generation.max_output_tokens > self.max_output_tokens:

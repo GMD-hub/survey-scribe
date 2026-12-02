@@ -718,6 +718,9 @@ class ExtractionPipeline:
             details: dict[str, Any] = {"block_id": chunk.id, "reason": reason}
             if isinstance(error, ProviderTransportError):
                 details["retryable"] = error.retryable
+                # Only a provider API error has .details. The keys above keep their values.
+                for key, value in (getattr(error, "details", None) or {}).items():
+                    details.setdefault(key, value)
             if isinstance(error, ProviderContentFilterError):
                 details["filter_stage"] = error.stage
                 details["filter_categories"] = list(error.categories)
