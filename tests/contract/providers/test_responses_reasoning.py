@@ -209,9 +209,7 @@ async def _offline_provider(
             await provider.aclose()
 
 
-async def _generate(
-    provider: InstructorOpenAIProvider, generation: GenerationConfig | None = None
-):
+async def _generate(provider: InstructorOpenAIProvider, generation: GenerationConfig | None = None):
     return await provider.generate(
         messages=MESSAGES,
         response_model=Answer,
@@ -495,7 +493,7 @@ async def test_pipeline_reports_a_refused_responses_call_as_provider_failed(
     [diagnostic] = [
         item for item in result.diagnostics if item.code is DiagnosticCode.provider_failed
     ]
-    assert diagnostic.code.value == "PROVIDER_FAILED"
+    assert diagnostic.code is DiagnosticCode.provider_failed
     assert diagnostic.details["retryable"] is False
     assert diagnostic.details["http_status"] == 400
     assert diagnostic.details["api_error_param"] == "temperature"
